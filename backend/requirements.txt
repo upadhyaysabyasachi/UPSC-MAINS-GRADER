@@ -8,3 +8,6 @@ pymupdf
 pillow
 groq
 openai
+supabase
+reportlab
+aiosmtplib

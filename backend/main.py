@@ -3,7 +3,7 @@ import json
 import io
 import re
 from typing import List, Optional
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -12,6 +12,11 @@ from dotenv import load_dotenv
 import fitz  
 from PIL import Image
 import google.generativeai as genai  # type: ignore
+from database import get_supabase
+from auth import get_current_user, register_user, login_user, logout_user
+from scorecard import generate_scorecard_pdf
+from email_service import send_scorecard_email
+from fastapi.responses import StreamingResponse
 
 load_dotenv()
 
@@ -47,6 +52,8 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")  # For OpenAI vision models
 # Initialize providers
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
+    print("Gemini client initialized")
+    
 
 # Groq client (lazy initialization)
 groq_client = None
@@ -80,6 +87,7 @@ class QAItem(BaseModel):
     student_answer: str
     score: Optional[float] = 0
     feedback: Optional[str] = ""
+    evaluation_id: Optional[str] = None  # Added for tracking
     
     @field_validator('full_marks', mode='before')
     @classmethod
@@ -108,6 +116,7 @@ class QAItem(BaseModel):
 class GradeRequest(BaseModel):
     qa_list: List[QAItem]
     model_name: str
+    file_name: Optional[str] = "evaluation.pdf"
 
 # --- Helper Functions (From your script) ---
 # (I have optimized these slightly for the API context)
@@ -148,7 +157,7 @@ CRITICAL RULES:
 # GRADE_PROMPT is defined later in the file - using the comprehensive version
 
 OCR_PROMPT = """
-You are an advanced OCR engine specialised in UPSC handwritten answer sheets. 
+You are an advanced OCR engine specialised in UPSC CSE Mains Exam handwritten answer sheets. 
 Process the image and return a JSON object with structured text, bounding boxes, 
 and metadata. Before extraction, perform the following preprocessing steps:
 
@@ -280,7 +289,7 @@ CRITICAL:
 - DO NOT mix question and answer
 - Return ONLY the JSON array, no markdown, no explanations"""
 GRADE_PROMPT = """
-You are a strict UPSC Mains examiner. You receive ONE question–answer JSON object.
+You are a strict UPSC CSE Mains examiner. You receive ONE question–answer JSON object.
 Grade it on MAX_MARKS (default 15, full marks is mentioned in the question statement).  Return ONLY a JSON object matching the schema below.
 
 {
@@ -639,16 +648,68 @@ async def root():
         "message": "UPSC Mains Grader API",
         "version": "1.0.0",
         "endpoints": {
-            "extract": "POST /extract - Extract questions and answers from uploaded file",
-            "grade": "POST /grade - Grade student answers",
+            "auth": {
+                "register": "POST /auth/register - Register new user",
+                "login": "POST /auth/login - Login user",
+                "logout": "POST /auth/logout - Logout user"
+            },
+            "extract": "POST /extract - Extract questions and answers from uploaded file (requires auth)",
+            "grade": "POST /grade - Grade student answers (requires auth)",
+            "evaluations": "GET /evaluations - Get user's evaluation history (requires auth)",
             "docs": "GET /docs - Interactive API documentation"
         }
     }
 
+# --- Authentication Endpoints ---
+
+class RegisterRequest(BaseModel):
+    email: str
+    password: str
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+class LogoutRequest(BaseModel):
+    token: str
+
+@app.post("/auth/register")
+async def register(request: RegisterRequest):
+    """Register a new user."""
+    try:
+        result = await register_user(request.email, request.password)
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Registration failed: {str(e)}")
+
+@app.post("/auth/login")
+async def login(request: LoginRequest):
+    """Login user and return session token."""
+    try:
+        result = await login_user(request.email, request.password)
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Login failed: {str(e)}")
+
+@app.post("/auth/logout")
+async def logout(request: LogoutRequest, current_user: dict = Depends(get_current_user)):
+    """Logout user."""
+    try:
+        result = await logout_user(request.token)
+        return result
+    except Exception as e:
+        # Even if logout fails, return success
+        return {"message": "Logged out"}
+
 @app.post("/extract")
 async def extract_content(
     file: UploadFile = File(...), 
-    model_name: str = Form("gemini-2.5-flash")
+    model_name: str = Form("gemini-2.5-flash"),
+    current_user: dict = Depends(get_current_user)
 ):
     print(f"\n=== Extract Request ===")
     print(f"File: {file.filename}, Model: {model_name}")
@@ -1008,7 +1069,10 @@ async def extract_content(
         raise HTTPException(status_code=500, detail=f"Unexpected error: {str(e)}")
 
 @app.post("/grade")
-async def grade_content(request: GradeRequest):
+async def grade_content(
+    request: GradeRequest,
+    current_user: dict = Depends(get_current_user)
+):
     print(f"\n=== Grade Request ===")
     print(f"Received grade request with {len(request.qa_list)} questions")
     print(f"Model: {request.model_name}")
@@ -1122,8 +1186,204 @@ async def grade_content(request: GradeRequest):
             graded_results.append(q)
 
     print(f"\n=== Grading Complete: {len(graded_results)} questions graded ===")
+    
+    # Save evaluation to Supabase
+    try:
+        total_score = sum(q.score or 0 for q in graded_results)
+        total_marks = sum(q.full_marks for q in graded_results)
+        
+        # Get file name from request
+        file_name = request.file_name or 'evaluation.pdf'
+        
+        evaluation_data = {
+            "user_id": current_user["id"],
+            "file_name": file_name,
+            "questions_data": [q.model_dump() for q in graded_results],
+            "total_score": float(total_score),
+            "total_marks": float(total_marks)
+        }
+        
+        supabase = get_supabase()
+        result = supabase.table("evaluations").insert(evaluation_data).execute()
+        
+        if result.data:
+            evaluation_id = result.data[0]["id"]
+            print(f"  ✓ Evaluation saved to database with ID: {evaluation_id}")
+            # Add evaluation_id to response
+            for q in graded_results:
+                q.evaluation_id = evaluation_id
+        else:
+            print("  ⚠ Warning: Failed to save evaluation to database")
+    except Exception as e:
+        print(f"  ⚠ Warning: Failed to save evaluation to database: {e}")
+        import traceback
+        traceback.print_exc()
+        # Don't fail the request if saving fails
+    
     return graded_results
+
+# --- Evaluation History Endpoints ---
+
+@app.get("/evaluations")
+async def get_evaluations(current_user: dict = Depends(get_current_user)):
+    """Get all evaluations for the current user."""
+    try:
+        supabase = get_supabase()
+        result = supabase.table("evaluations")\
+            .select("*")\
+            .eq("user_id", current_user["id"])\
+            .order("created_at", desc=True)\
+            .execute()
+        
+        if result.data:
+            # Return simplified evaluation list
+            evaluations = []
+            for eval_data in result.data:
+                evaluations.append({
+                    "id": eval_data["id"],
+                    "file_name": eval_data["file_name"],
+                    "total_score": eval_data.get("total_score", 0),
+                    "total_marks": eval_data.get("total_marks", 0),
+                    "created_at": eval_data.get("created_at")
+                })
+            return {"evaluations": evaluations}
+        return {"evaluations": []}
+    except Exception as e:
+        print(f"Error fetching evaluations: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to fetch evaluations: {str(e)}")
+
+@app.get("/evaluations/{evaluation_id}")
+async def get_evaluation(evaluation_id: str, current_user: dict = Depends(get_current_user)):
+    """Get a specific evaluation by ID."""
+    try:
+        supabase = get_supabase()
+        result = supabase.table("evaluations")\
+            .select("*")\
+            .eq("id", evaluation_id)\
+            .eq("user_id", current_user["id"])\
+            .execute()
+        
+        if not result.data or len(result.data) == 0:
+            raise HTTPException(status_code=404, detail="Evaluation not found")
+        
+        evaluation = result.data[0]
+        return {
+            "id": evaluation["id"],
+            "file_name": evaluation["file_name"],
+            "questions_data": evaluation["questions_data"],
+            "total_score": evaluation.get("total_score", 0),
+            "total_marks": evaluation.get("total_marks", 0),
+            "created_at": evaluation.get("created_at")
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Error fetching evaluation: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to fetch evaluation: {str(e)}")
+
+@app.get("/evaluations/{evaluation_id}/scorecard")
+async def get_scorecard(evaluation_id: str, current_user: dict = Depends(get_current_user)):
+    """Generate and return PDF scorecard for an evaluation."""
+    try:
+        supabase = get_supabase()
+        result = supabase.table("evaluations")\
+            .select("*")\
+            .eq("id", evaluation_id)\
+            .eq("user_id", current_user["id"])\
+            .execute()
+        
+        if not result.data or len(result.data) == 0:
+            raise HTTPException(status_code=404, detail="Evaluation not found")
+        
+        evaluation = result.data[0]
+        questions = evaluation.get("questions_data", [])
+        total_score = evaluation.get("total_score", 0)
+        total_marks = evaluation.get("total_marks", 0)
+        file_name = evaluation.get("file_name", "evaluation.pdf")
+        created_at = evaluation.get("created_at")
+        
+        # Generate PDF
+        pdf_buffer = generate_scorecard_pdf(
+            user_email=current_user["email"],
+            file_name=file_name,
+            questions=questions,
+            total_score=float(total_score),
+            total_marks=float(total_marks),
+            created_at=created_at
+        )
+        
+        return StreamingResponse(
+            pdf_buffer,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="scorecard_{evaluation_id[:8]}.pdf"'
+            }
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Error generating scorecard: {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Failed to generate scorecard: {str(e)}")
+
+@app.post("/evaluations/{evaluation_id}/send-email")
+async def send_evaluation_email(evaluation_id: str, current_user: dict = Depends(get_current_user)):
+    """Send evaluation scorecard to user's email."""
+    try:
+        supabase = get_supabase()
+        result = supabase.table("evaluations")\
+            .select("*")\
+            .eq("id", evaluation_id)\
+            .eq("user_id", current_user["id"])\
+            .execute()
+        
+        if not result.data or len(result.data) == 0:
+            raise HTTPException(status_code=404, detail="Evaluation not found")
+        
+        evaluation = result.data[0]
+        questions = evaluation.get("questions_data", [])
+        total_score = evaluation.get("total_score", 0)
+        total_marks = evaluation.get("total_marks", 0)
+        file_name = evaluation.get("file_name", "evaluation.pdf")
+        created_at = evaluation.get("created_at")
+        
+        # Generate PDF
+        pdf_buffer = generate_scorecard_pdf(
+            user_email=current_user["email"],
+            file_name=file_name,
+            questions=questions,
+            total_score=float(total_score),
+            total_marks=float(total_marks),
+            created_at=created_at
+        )
+        
+        # Send email
+        await send_scorecard_email(
+            to_email=current_user["email"],
+            user_name=current_user["email"].split("@")[0],  # Use email prefix as name
+            file_name=file_name,
+            total_score=float(total_score),
+            total_marks=float(total_marks),
+            pdf_buffer=pdf_buffer,
+            evaluation_id=evaluation_id
+        )
+        
+        return {"message": "Scorecard sent to email successfully", "email": current_user["email"]}
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Error sending email: {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Failed to send email: {str(e)}")
 
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
+    print("FastAPI application is starting...")
+    print(f"GEMINI_API_KEY set: {bool(GEMINI_API_KEY)}")
+    print(f"GROQ_API_KEY set: {bool(GROQ_API_KEY)}")
+    print(f"OPENAI_API_KEY set: {bool(OPENAI_API_KEY)}")
+    print("All provider clients initialized where available!")
